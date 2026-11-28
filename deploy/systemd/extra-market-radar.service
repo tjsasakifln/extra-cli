@@ -3,6 +3,9 @@ Description=Extra Consultoria — sanitized PNCP Market Radar projection
 Documentation=file:/opt/confenge-market-radar-producer/current/docs/contracts/market-radar-v1.md
 After=postgresql.service
 Wants=postgresql.service
+# A failed projection leaves the previous pointer to age out; the web consumer
+# then stops publishing news (stale_or_invalid_radar_clock). Surface it at once.
+OnFailure=extra-onfailure@%n.service
 # Independent read consumer of the persisted datalake. Never couple this unit
 # to pncp-contracts.service with OnSuccess, Requires or BindsTo.
 

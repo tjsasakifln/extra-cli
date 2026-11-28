@@ -102,6 +102,21 @@ def record_service_failure(
     return result
 
 
+def webhook_from_env(env: dict[str, str] | None = None) -> str | None:
+    """Webhook for failure delivery.
+
+    ``check-alerts`` and ``alert_pipeline`` read ``NOTIFY_WEBHOOK_URL``; this unit
+    historically read only ``WEBHOOK_URL``. Accept both so configuring either one
+    cannot leave a failing service silent on the other path.
+    """
+    source = os.environ if env is None else env
+    for key in ("WEBHOOK_URL", "NOTIFY_WEBHOOK_URL"):
+        value = (source.get(key) or "").strip()
+        if value:
+            return value
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--service", required=True)
@@ -116,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         service=args.service,
         host=args.host,
         ledger=args.ledger,
-        webhook_url=os.getenv("WEBHOOK_URL"),
+        webhook_url=webhook_from_env(),
     )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
