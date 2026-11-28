@@ -812,3 +812,20 @@ def test_systemd_units_use_bundle_venv_and_service_mode() -> None:
     assert "StateDirectoryMode=0750" in onfailure
     assert "/opt/extra-consultoria/.venv/bin/python" in onfailure
     assert "scripts/ops/onfailure_alert.py" in onfailure
+
+
+def test_onfailure_webhook_accepts_either_env_name() -> None:
+    from scripts.ops.onfailure_alert import webhook_from_env
+
+    assert webhook_from_env({}) is None
+    assert webhook_from_env({"WEBHOOK_URL": "  "}) is None
+    assert webhook_from_env({"NOTIFY_WEBHOOK_URL": "https://a.invalid/h"}) == "https://a.invalid/h"
+    both = {"WEBHOOK_URL": "https://old.invalid/h", "NOTIFY_WEBHOOK_URL": "https://new.invalid/h"}
+    assert webhook_from_env(both) == "https://old.invalid/h"
+
+
+def test_market_radar_failure_is_not_silent() -> None:
+    radar = Path("deploy/systemd/extra-market-radar.service").read_text(encoding="utf-8")
+    assert "OnFailure=extra-onfailure@%n.service" in radar
+    # Never chain a success path: the radar must stay independent of ingestion.
+    assert "OnSuccess=" not in radar
