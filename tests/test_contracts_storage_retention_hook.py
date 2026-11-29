@@ -55,6 +55,7 @@ def test_retention_hook_measures_serialized_batch_and_uses_outer_fence(
     monkeypatch.setenv("STORAGE_RETENTION_APPLY", "1")
     monkeypatch.setenv("STORAGE_RETENTION_SPACE_PATH", str(tmp_path))
     monkeypatch.setenv("STORAGE_RETENTION_FILE_ROOTS", str(tmp_path))
+    monkeypatch.setenv("STORAGE_RETENTION_ALLOW_CANONICAL_PURGE", "1")
     monkeypatch.setattr("scripts.ops.storage_retention.run_retention", fake_run_retention)
     monkeypatch.setattr(
         "scripts.crawl.run_contracts_90d_pilot._claim_retention_batch",
@@ -108,6 +109,8 @@ def test_retention_hook_maps_reusable_capacity_to_its_growing_relation(
     captured = {}
     monkeypatch.setenv("STORAGE_RETENTION_ENABLED", "1")
     monkeypatch.setenv("STORAGE_RETENTION_SPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("STORAGE_RETENTION_ALLOW_CANONICAL_PURGE", "1")
+    monkeypatch.setenv("STORAGE_RETENTION_PRUNE_HISTORY", "1")
     monkeypatch.setattr(
         "scripts.ops.storage_retention.run_retention",
         lambda **kwargs: captured.update(kwargs) or FakeReport("PLAN_SUFFICIENT"),
@@ -128,6 +131,103 @@ def test_retention_hook_maps_reusable_capacity_to_its_growing_relation(
     assert result and result["status"] == "PLAN_SUFFICIENT"
     assert captured["canonical_required_bytes"] == 25
     assert captured["history_required_bytes"] == 25
+
+
+def _enable_apply_without_relation_purge(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("STORAGE_RETENTION_ENABLED", "1")
+    monkeypatch.setenv("STORAGE_RETENTION_APPLY", "1")
+    monkeypatch.setenv("STORAGE_RETENTION_SPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("STORAGE_RETENTION_MINIMUM_FREE_BYTES", "1000")
+    monkeypatch.setenv("STORAGE_RETENTION_ALLOW_CANONICAL_PURGE", "0")
+    monkeypatch.setenv("STORAGE_RETENTION_PRUNE_HISTORY", "0")
+    monkeypatch.setattr(
+        "scripts.crawl.run_contracts_90d_pilot._claim_retention_batch",
+        lambda *_args, **_kwargs: ("CLAIMED_NEW", "token", None),
+    )
+
+
+def test_growth_without_relation_purge_is_satisfied_by_the_physical_watermark(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _enable_apply_without_relation_purge(monkeypatch, tmp_path)
+    completed = []
+    monkeypatch.setattr(
+        "scripts.crawl.run_contracts_90d_pilot._complete_retention_batch",
+        lambda _conn, key, token, result: completed.append((key, token, result["status"])),
+    )
+    monkeypatch.setattr("scripts.ops.storage_retention.filesystem_free_bytes", lambda _path: 5000)
+
+    def should_not_run(**_kwargs):
+        raise AssertionError("no old data may be traded for growth without a purge opt-in")
+
+    monkeypatch.setattr("scripts.ops.storage_retention.run_retention", should_not_run)
+
+    result = _retain_storage_after_durable_batch(
+        object(),
+        [{"contrato_id": "abc"}],
+        growth_bytes=8192,
+        growth_by_relation={"pncp_supplier_contracts": 8192},
+        writer_fence_already_held=True,
+    )
+
+    assert result and result["status"] == "WATERMARK_MET"
+    assert result["filesystem_free_before"] == 5000
+    assert [status for _key, _token, status in completed] == ["WATERMARK_MET"]
+
+
+def test_growth_without_relation_purge_below_watermark_only_attempts_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _enable_apply_without_relation_purge(monkeypatch, tmp_path)
+    captured = {}
+    monkeypatch.setattr("scripts.crawl.run_contracts_90d_pilot._complete_retention_batch", lambda *_a, **_k: None)
+    monkeypatch.setattr("scripts.ops.storage_retention.filesystem_free_bytes", lambda _path: 10)
+    monkeypatch.setattr(
+        "scripts.ops.storage_retention.run_retention",
+        lambda **kwargs: captured.update(kwargs) or FakeReport("INSUFFICIENT", filesystem_freed_bytes=0),
+    )
+
+    result = _retain_storage_after_durable_batch(
+        object(),
+        [{"contrato_id": "abc"}],
+        growth_bytes=8192,
+        growth_by_relation={"pncp_supplier_contracts": 4096, "contract_version_history": 4096},
+        writer_fence_already_held=True,
+    )
+
+    assert result and result["status"] == "INSUFFICIENT"
+    assert captured["allow_canonical_purge"] is False
+    assert captured["history_connection"] is None
+    assert captured["canonical_required_bytes"] == 0
+    assert captured["history_required_bytes"] == 0
+
+
+def test_watermark_met_is_persisted_as_satisfied_ledger_state() -> None:
+    from scripts.crawl.run_contracts_90d_pilot import _complete_retention_batch
+
+    executed = []
+
+    class Cursor:
+        rowcount = 1
+
+        def execute(self, _sql, params):
+            executed.append(params)
+
+        def close(self):
+            pass
+
+    class Conn:
+        def cursor(self):
+            return Cursor()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    _complete_retention_batch(Conn(), "key", "token", {"status": "WATERMARK_MET"})
+    assert executed and executed[0][0] == "SATISFIED"
 
 
 def test_apply_requires_space_path(monkeypatch: pytest.MonkeyPatch) -> None:

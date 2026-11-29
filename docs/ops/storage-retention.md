@@ -130,6 +130,16 @@ STORAGE_RETENTION_LOW_FREE_BYTES=10737418240
 STORAGE_RETENTION_MINIMUM_FREE_BYTES=10737418240
 ```
 
+Sem opt-in de poda de relação (`STORAGE_RETENTION_ALLOW_CANONICAL_PURGE=0` e
+`STORAGE_RETENTION_PRUNE_HISTORY=0`), o hook pós-commit não compensa o
+crescimento das tabelas: nenhuma linha antiga é trocada pelos bytes novos, já
+que apagá-las não aumentaria `df`. Ele só verifica o watermark físico; acima de
+`MINIMUM_FREE_BYTES` registra `WATERMARK_MET` (estado `SATISFIED` no ledger) e,
+abaixo dele, tenta apenas arquivos elegíveis e fica `INSUFFICIENT` se não
+bastar. Essa é a configuração que preserva o maior número de contratos; o
+espaço físico é garantido pelo preflight e pela retenção dos artefatos de
+deploy no host.
+
 Ao ativar `STORAGE_RETENTION_APPLY=1`, `SPACE_PATH` e
 `LOW_FREE_BYTES` positivo são obrigatórios e são validados antes de qualquer
 upsert. `MINIMUM_FREE_BYTES` controla o gate pós-commit e, se omitido, herda
