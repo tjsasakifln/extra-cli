@@ -766,7 +766,11 @@ def _complete_retention_batch(
     conn: Any, batch_key: str, claim_token: str, result: dict[str, Any]
 ) -> None:
     raw_status = str(result.get("status") or "")
-    state = "SATISFIED" if raw_status in {"SATISFIED", "SATISFIED_REUSABLE"} else "DEGRADED"
+    state = (
+        "SATISFIED"
+        if raw_status in {"SATISFIED", "SATISFIED_REUSABLE", "WATERMARK_MET"}
+        else "DEGRADED"
+    )
     if raw_status == "RETENTION_ERROR_AFTER_COMMIT":
         state = "ERROR"
     cur = conn.cursor()
@@ -989,6 +993,42 @@ def _retain_storage_after_durable_batch(
             canonical_growth = growth_bytes
         canonical_required = int(canonical_growth * safety_factor + 0.999999)
         history_required = int(history_growth * safety_factor + 0.999999)
+        if not (prune_history or allow_canonical_purge):
+            # Without a relation-pruning opt-in there is no old data to trade
+            # for the growth: deleting rows would not raise `df` anyway. The
+            # only actionable obligation is the physical watermark, which the
+            # pre-mutation preflight also enforces. Requiring growth matching
+            # here would mark every growing batch DEGRADED and fail the run.
+            canonical_required = 0
+            history_required = 0
+            if space_path is not None and minimum_free_bytes > 0:
+                from scripts.ops.storage_retention import filesystem_free_bytes
+
+                free_now = filesystem_free_bytes(space_path)
+                if free_now >= minimum_free_bytes:
+                    result = {
+                        "status": "WATERMARK_MET",
+                        "dry_run": not apply,
+                        "filesystem_free_before": free_now,
+                        "minimum_free_bytes": minimum_free_bytes,
+                        "filesystem_freed_bytes": 0,
+                        "relation_reusable_bytes": 0,
+                        "canonical_reusable_bytes": 0,
+                        "transport_bytes": transport_bytes,
+                        "growth_bytes": growth_bytes,
+                        "growth_by_relation": growth_by_relation,
+                        "batch_key": batch_key,
+                        "retention_unit_key": retention_unit_key,
+                    }
+                    logger.info("storage_retention=%s", json.dumps(result, ensure_ascii=False, default=str))
+                    if apply and claim_token is not None:
+                        try:
+                            _complete_retention_batch(conn, batch_key, claim_token, result)
+                        except Exception as exc:  # nothing was deleted; keep ingest unaffected
+                            logger.exception(
+                                "could not finalize storage retention ledger batch=%s: %s", batch_key, exc
+                            )
+                    return result
         report = run_retention(
             target_bytes=growth_bytes,
             policy=FilePolicy(
@@ -2080,6 +2120,7 @@ def run_pilot(
             not in {
                 "SATISFIED",
                 "SATISFIED_REUSABLE",
+                "WATERMARK_MET",
                 "NO_PHYSICAL_GROWTH",
                 "ALREADY_COMPLETED",
                 "PLAN_SUFFICIENT",
