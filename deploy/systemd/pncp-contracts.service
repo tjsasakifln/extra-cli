@@ -30,14 +30,27 @@ Environment=CONTRACTS_PAGE_RETRY_CAP_SECONDS=30
 # The update-date population is legitimately mutable while PNCP retifications
 # move contracts between days. Replay from page 1; only a later stable full
 # pass may close the window. The Python runner may perform one complete second
-# attempt after a five-minute delay, so the whole oneshot is bounded to 320
-# minutes while the single writer fence remains held.
+# attempt after a five-minute delay for a generic typed upstream failure.
 Environment=CONTRACTS_WINDOW_RETRY_MAX=2
 Environment=CONTRACTS_WINDOW_RETRY_DELAY_SECONDS=60
+# PNCP is unavailable (HTTP 503 on every window) every night ~04:00-04:35
+# America/Sao_Paulo. After two consecutive windows end only in transient
+# upstream failures, the attempt defers the remaining windows (never marked
+# complete) instead of spending the page retry budget on each of them. A
+# tripped breaker earns progressive replays (5, 15, 30, 30 min) so the 04:00
+# slot recovers once PNCP returns instead of waiting for 08:00. Each failed
+# attempt then costs two windows of requests, fewer than the previous single
+# replay of all seven. Replays never start after 3 h, inside TimeoutStartSec.
+Environment=CONTRACTS_SOURCE_OUTAGE_WINDOWS=2
+Environment=CONTRACTS_OUTAGE_RETRY_DELAYS_SECONDS=300,900,1800,1800
+Environment=CONTRACTS_RETRY_BUDGET_SECONDS=10800
 # ONE_PRODUCTION_LOCK_DOMAIN — lock acquired inside run_contracts_incremental.
 # Exit 75 means another writer owns the fence: it is neither a source success
 # nor retryable, so it must not trigger OnSuccess. The Python runner owns its
-# single bounded replay for typed upstream failures; systemd never restarts it.
+# bounded replays for typed upstream failures; systemd never restarts it.
+# Exit 73 means the storage guard refused every batch (free space below
+# STORAGE_RETENTION_LOW_FREE_BYTES); check-alerts raises the same condition as
+# a critical "contracts_storage_guard" alert with the bytes to free.
 # The checkpoint has to live outside the release tree: releases are immutable and
 # read-only, and a crawl that cannot write its checkpoint restarts from zero and
 # fails closed. This was a hand-written drop-in on the host, which is how a

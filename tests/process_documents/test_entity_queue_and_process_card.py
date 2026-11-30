@@ -246,7 +246,8 @@ def test_process_documents_cli_reports_scale_block_as_structured_result(
         code = main(["probe", "--limit", "10"])
 
     payload = capsys.readouterr().out
-    assert code == 1
+    # Governance hold, not a crash: same exit as weekly_cycle.EXIT_BLOCKED.
+    assert code == 3
     assert '"terminal_state": "BLOCKED"' in payload
     assert '"queue_mutated": false' in payload
     assert "PILOT_APPROVAL_MISSING" in payload

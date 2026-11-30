@@ -1678,6 +1678,12 @@ def stage_delivery(
     elif not excel_ok:
         delivery_status = "fail"
         excel_note = excel_note or "Excel generation failed — required for delivery=ok"
+    elif not pdf_ok and pilot_gate_blocker(pdf_status):
+        # Governance hold, not a technical defect: the PDF waits for a human
+        # pilot approval (EXTRA_PILOT_APPROVAL). Report it as BLOCKED (exit 3)
+        # so the alert names the owner and action instead of EXIT_TECH.
+        delivery_status = "blocked"
+        excel_note = excel_note or f"PDF blocked by pilot gate — {pdf_status}"
     elif not pdf_ok:
         delivery_status = "fail"
         excel_note = excel_note or f"PDF generation failed — {pdf_status}"
@@ -1790,7 +1796,12 @@ def stage_delivery(
         "claims_count": len(claims),
     }
     err_msg = None
-    if delivery_status != "ok":
+    if delivery_status == "blocked":
+        err_msg = (
+            f"PDF blocked by governance gate {pilot_gate_blocker(pdf_status)} ({pdf_status}); "
+            "ACTION: a human must approve the pilot scale and set EXTRA_PILOT_APPROVAL"
+        )
+    elif delivery_status != "ok":
         if not pdf_ok:
             err_msg = f"PDF missing/failed ({pdf_status})"
         else:
@@ -1893,6 +1904,15 @@ def _default_gaps(conn: Any, intel: dict[str, Any]) -> list[dict[str, Any]]:
                 }
             )
     return gaps
+
+
+PILOT_GATE_BLOCKERS = ("PILOT_APPROVAL_MISSING", "PILOT_APPROVAL_INVALID")
+
+
+def pilot_gate_blocker(pdf_status: str | None) -> str | None:
+    """Return the pilot-gate code when the PDF was withheld by governance."""
+    text = str(pdf_status or "")
+    return next((code for code in PILOT_GATE_BLOCKERS if code in text), None)
 
 
 def compute_exit_code(

@@ -225,6 +225,91 @@ def check_disk(registry: AlertRegistry) -> None:
         logger.warning("Cannot check disk: %s", e)
 
 
+def check_contracts_storage_guard(
+    registry: AlertRegistry,
+    *,
+    env: dict[str, str] | None = None,
+    free_bytes: int | None = None,
+) -> None:
+    """Alert on the same absolute watermark the contracts storage guard enforces.
+
+    The percentage disk check above can stay at "warning" (e.g. 89.7% used on a
+    503G disk) while the collector already refuses every batch below
+    ``STORAGE_RETENTION_LOW_FREE_BYTES`` (50 GiB in production). That is what
+    happened on 23-25/11/2026: ingestion stopped, the market radar went
+    ``source_stale`` after 48 h, and the cause was visible only in the journal.
+    """
+    source = os.environ if env is None else env
+    if (source.get("STORAGE_RETENTION_APPLY") or "0").strip() != "1":
+        return
+    space_path = (source.get("STORAGE_RETENTION_SPACE_PATH") or "").strip()
+    try:
+        low_free = int((source.get("STORAGE_RETENTION_LOW_FREE_BYTES") or "0").strip())
+    except ValueError:
+        low_free = 0
+    if not space_path or low_free <= 0:
+        registry.add(
+            severity=1,
+            category="storage_guard",
+            title="Guard de armazenamento de contratos sem configuracao valida",
+            message=(
+                "STORAGE_RETENTION_APPLY=1 exige STORAGE_RETENTION_SPACE_PATH e "
+                "STORAGE_RETENTION_LOW_FREE_BYTES positivos; a coleta PNCP falha fechada sem eles."
+            ),
+        )
+        return
+    try:
+        warn_ratio = float((source.get("ALERT_STORAGE_GUARD_WARN_RATIO") or "1.10").strip())
+    except ValueError:
+        warn_ratio = 1.10
+    if free_bytes is None:
+        try:
+            free_bytes = int(shutil.disk_usage(space_path).free)
+        except OSError as exc:
+            registry.add(
+                severity=2,
+                category="storage_guard",
+                title="Espaco livre do guard de contratos desconhecido",
+                message=f"Nao foi possivel medir {space_path}; ausencia de medida nao e folga.",
+                details=str(exc),
+            )
+            return
+    gib = 1024**3
+    details = json.dumps(
+        {
+            "space_path": space_path,
+            "free_bytes": free_bytes,
+            "low_free_bytes": low_free,
+            "shortfall_bytes": max(0, low_free - free_bytes),
+        }
+    )
+    if free_bytes < low_free:
+        registry.add(
+            severity=2,
+            category="storage_guard",
+            title="Coleta de contratos PNCP bloqueada pelo guard de armazenamento",
+            message=(
+                f"{free_bytes / gib:.1f} GiB livres em {space_path}, abaixo do minimo de "
+                f"{low_free / gib:.1f} GiB exigido por STORAGE_RETENTION_LOW_FREE_BYTES. "
+                "pncp-contracts recusa todos os lotes (saida 73) e o radar de mercado fica "
+                f"source_stale apos 48 h. Acao: liberar ao menos {(low_free - free_bytes) / gib:.1f} GiB "
+                "nesse sistema de arquivos."
+            ),
+            details=details,
+        )
+    elif free_bytes < low_free * warn_ratio:
+        registry.add(
+            severity=1,
+            category="storage_guard",
+            title="Espaco livre perto do bloqueio da coleta de contratos PNCP",
+            message=(
+                f"{free_bytes / gib:.1f} GiB livres em {space_path}; a coleta para abaixo de "
+                f"{low_free / gib:.1f} GiB. Liberar espaco antes do bloqueio."
+            ),
+            details=details,
+        )
+
+
 def check_db_online(registry: AlertRegistry) -> None:
     """Check PostgreSQL connectivity via psql."""
     logger.debug("Checking DB connectivity")
@@ -529,6 +614,7 @@ def run_checks(dry_run: bool = False) -> AlertRegistry:
 
     # Infrastructure checks
     check_disk(registry)
+    check_contracts_storage_guard(registry)
     check_db_online(registry)
     check_storage_box(registry)
     check_backup(registry)

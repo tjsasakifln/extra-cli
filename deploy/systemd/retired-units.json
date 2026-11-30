@@ -1,0 +1,21 @@
+{
+  "schema": "extra-cli/retired-systemd-units/1.0.0",
+  "description": "Units that ran on the host but are not (or no longer) part of the versioned deploy. Each entry is an explicit RETIRE decision with the host commands an operator runs once; nothing here is applied automatically.",
+  "units": [
+    {
+      "unit": "extra-public-read-refresh.service",
+      "companions": ["extra-public-read-refresh.timer"],
+      "decision": "RETIRE",
+      "decided_at": "2026-11-30",
+      "reason": "Hand-installed on ec-prod on 2026-08-15 and never versioned in deploy/systemd. Its ExecStart calls `python -m scripts.public_read refresh --state-dir /var/lib/extra-consultoria/public_read`, a subcommand that never existed in this repository (the CLI offers export-research, export-margin, health). No producer writes incoming/{research,margin}.json and current/ has stayed empty, so there is nothing to refresh; it failed every day with exit 2 since at least 2026-09-07.",
+      "evidence": "journalctl -u extra-public-read-refresh.service: `argument command: invalid choice: 'refresh' (choose from export-research, export-margin, health)`; /var/lib/extra-consultoria/public_read/{incoming,current,last-known-good} empty since 2026-08-15.",
+      "replacement": "None. Public-read exports are produced on demand by `python -m scripts.public_read export-research|export-margin` and `python -m scripts.public_read_consumers refresh --consumer ...`; a scheduled refresh needs a versioned unit and a real producer first.",
+      "host_actions": [
+        "systemctl disable --now extra-public-read-refresh.timer",
+        "rm /etc/systemd/system/extra-public-read-refresh.service /etc/systemd/system/extra-public-read-refresh.timer",
+        "systemctl daemon-reload",
+        "systemctl reset-failed extra-public-read-refresh.service"
+      ]
+    }
+  ]
+}

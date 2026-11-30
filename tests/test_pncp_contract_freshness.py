@@ -554,6 +554,9 @@ def test_pncp_contracts_service_has_production_read_timeout() -> None:
     assert "Environment=CONTRACTS_PAGE_RETRY_CAP_SECONDS=30" in service
     assert "Environment=CONTRACTS_WINDOW_RETRY_MAX=2" in service
     assert "Environment=CONTRACTS_WINDOW_RETRY_DELAY_SECONDS=60" in service
+    assert "Environment=CONTRACTS_SOURCE_OUTAGE_WINDOWS=2" in service
+    assert "Environment=CONTRACTS_OUTAGE_RETRY_DELAYS_SECONDS=300,900,1800,1800" in service
+    assert "Environment=CONTRACTS_RETRY_BUDGET_SECONDS=10800" in service
     assert "TimeoutStartSec=320min" in service
 
 
