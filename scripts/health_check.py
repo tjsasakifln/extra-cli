@@ -19,7 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from config.logging_config import get_logger, set_correlation_id
@@ -155,6 +155,92 @@ CRITICAL_UNIT_TOKENS = (
     "extra-contracts-soak",
     "extra-weekly",
 )
+
+
+# Durable ledgers written by the OnFailure recorder and by check-alerts. A
+# delivery failure in either one means alerts only reach this host's disk.
+ALERT_DELIVERY_LEDGERS = (
+    Path(os.getenv("ALERT_ONFAILURE_LEDGER", "/var/lib/extra-consultoria/alerts/onfailure.jsonl")),
+    Path(os.getenv("ALERT_LEDGER_PATH", "/var/lib/extra-consultoria/alerts/alert_ledger.jsonl")),
+)
+ALERT_DELIVERY_WINDOW_HOURS = float(os.getenv("ALERT_DELIVERY_WINDOW_HOURS", "24"))
+_DELIVERY_FAILURE_EVENTS = frozenset({"delivery_failed", "webhook_failure"})
+_LEDGER_TAIL_BYTES = 2 * 1024 * 1024
+
+
+def _parse_ledger_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _ledger_tail(path: Path) -> list[dict]:
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - _LEDGER_TAIL_BYTES))
+        raw = handle.read().decode("utf-8", errors="replace")
+    events: list[dict] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+    return events
+
+
+def check_alert_delivery(
+    ledgers: tuple[Path, ...] = ALERT_DELIVERY_LEDGERS,
+    *,
+    now: datetime | None = None,
+    window_hours: float = ALERT_DELIVERY_WINDOW_HOURS,
+) -> tuple[bool, str]:
+    """Fail when alert delivery itself failed within the window.
+
+    Successful deliveries are not ledgered, so the signal is the presence of
+    recent delivery failures. Without this check a dead webhook stays silent:
+    every OnFailure and check-alerts event lands only in local JSONL files.
+    """
+    current = now or datetime.now(UTC)
+    cutoff = current - timedelta(hours=window_hours)
+    failures: list[tuple[datetime, str]] = []
+    unreadable: list[str] = []
+    for ledger in ledgers:
+        if not ledger.is_file():
+            continue
+        try:
+            events = _ledger_tail(ledger)
+        except OSError as exc:
+            unreadable.append(f"{ledger.name}: {exc.__class__.__name__}")
+            continue
+        for event in events:
+            if event.get("event") not in _DELIVERY_FAILURE_EVENTS:
+                continue
+            at = _parse_ledger_time(event.get("at"))
+            if at is None or at < cutoff:
+                continue
+            reason = str(event.get("reason") or event.get("message") or "unknown")
+            failures.append((at, reason.splitlines()[0][:80]))
+    if unreadable:
+        return False, "alert delivery ledgers unreadable: " + ", ".join(unreadable)
+    if not failures:
+        return True, f"no alert delivery failures in last {window_hours:g}h"
+    last_at, last_reason = max(failures)
+    return False, (
+        f"alert delivery failing: {len(failures)} failed deliveries in last {window_hours:g}h "
+        f"(last {last_at.isoformat()}: {last_reason}); alerts only reach the host ledgers. "
+        "ACTION: point NOTIFY_WEBHOOK_URL (or WEBHOOK_URL) in /opt/extra-consultoria/.env at a "
+        "working channel and verify with scripts/check-alerts.py --test"
+    )
 
 
 def check_failed_units() -> tuple[bool, str]:
@@ -336,6 +422,11 @@ def main() -> int:
     fu_ok, fu_msg = check_failed_units()
     results["failed_units"] = {"status": "pass" if fu_ok else "fail", "message": fu_msg}
     if not fu_ok:
+        exit_code = 2
+
+    ad_ok, ad_msg = check_alert_delivery()
+    results["alert_delivery"] = {"status": "pass" if ad_ok else "fail", "message": ad_msg}
+    if not ad_ok:
         exit_code = 2
 
     tm_ok, tm_msg = check_critical_timers()

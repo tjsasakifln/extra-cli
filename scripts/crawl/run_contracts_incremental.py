@@ -19,7 +19,11 @@ Exit codes:
   1 — incomplete / failed / unproven
   2 — usage error
   75 — contracts writer lock busy (not a source failure)
-  77 — only transient PNCP/source-population-drift failure; service may retry once
+  77 — only transient PNCP/source-population-drift failure, after the runner's
+       own bounded replays (one generic replay; a short outage schedule when
+       the source-outage breaker tripped)
+  73 — storage guard refused every batch (free space below the watermark)
+  78 — contracts persisted but storage retention is DEGRADED
 """
 
 from __future__ import annotations
@@ -63,7 +67,44 @@ INCREMENTAL_QUERY_KIND = "update"
 INCREMENTAL_WINDOW_DAYS = 1
 EXIT_RETRYABLE_SOURCE = 77
 EXIT_RETENTION_DEGRADED = 78
+EXIT_STORAGE_REFUSED = 73
+# Internal only: an attempt ended early because the source-outage breaker
+# tripped. Never returned to systemd; mapped back to EXIT_RETRYABLE_SOURCE.
+EXIT_SOURCE_OUTAGE = 69
 RETRY_DELAY_SECONDS = 300
+# PNCP's nightly unavailability lasts ~35 min (observed 04:00-04:36 BRT every
+# day 2026-11-20..30). One replay after 5 min always landed inside it, so the
+# window waited for the next 4h slot. When the breaker proves a source-wide
+# outage, wait progressively longer instead; each failed attempt costs at most
+# two windows of requests, so the whole schedule sends fewer requests than the
+# previous single replay did.
+DEFAULT_OUTAGE_RETRY_DELAYS_SECONDS = (300, 900, 1800, 1800)
+# Wall-clock budget for starting another replay (the unit allows 320 min).
+DEFAULT_RETRY_BUDGET_SECONDS = 3 * 3600
+
+
+def outage_retry_delays(env: dict[str, str] | None = None) -> tuple[float, ...]:
+    """Parse ``CONTRACTS_OUTAGE_RETRY_DELAYS_SECONDS`` (comma separated)."""
+    source = os.environ if env is None else env
+    raw = (source.get("CONTRACTS_OUTAGE_RETRY_DELAYS_SECONDS") or "").strip()
+    if not raw:
+        return DEFAULT_OUTAGE_RETRY_DELAYS_SECONDS
+    delays: list[float] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        value = float(item)
+        if value < 0:
+            raise ValueError("CONTRACTS_OUTAGE_RETRY_DELAYS_SECONDS must be non-negative")
+        delays.append(value)
+    return tuple(delays)
+
+
+def retry_budget_seconds(env: dict[str, str] | None = None) -> float:
+    source = os.environ if env is None else env
+    raw = (source.get("CONTRACTS_RETRY_BUDGET_SECONDS") or "").strip()
+    return float(raw) if raw else float(DEFAULT_RETRY_BUDGET_SECONDS)
 
 
 def current_incremental_window_keys(
@@ -163,18 +204,88 @@ def retry_exit_for_report(report: dict[str, object]) -> int:
     if not errors:
         return 1
     if all(_is_retryable_source_error(error) for error in errors):
+        outage = report.get("source_outage")
+        if isinstance(outage, dict) and outage.get("tripped"):
+            return EXIT_SOURCE_OUTAGE
         return EXIT_RETRYABLE_SOURCE
     return 1
 
 
-def run_with_one_retry(run, *, sleep=time.sleep) -> int:
-    """Run at most twice; only typed upstream exit 77 earns the second call."""
-    result = run()
-    if result != EXIT_RETRYABLE_SOURCE:
+def failure_exit_for_report(report: dict[str, object]) -> int:
+    """Exit code for a failed attempt: storage refusal first, then retry class.
+
+    A storage refusal is local and structural: replaying cannot free disk, so
+    it is never retried and carries its own exit code and operator action.
+    """
+    refusal = report.get("storage_refusal")
+    if isinstance(refusal, dict) and refusal.get("reason_code"):
+        logger.error(
+            "Contracts ingestion BLOCKED by storage guard: %s available=%s required=%s. ACTION: %s",
+            refusal.get("reason_code"),
+            refusal.get("available_bytes"),
+            refusal.get("required_bytes"),
+            refusal.get("action"),
+        )
+        return EXIT_STORAGE_REFUSED
+    return retry_exit_for_report(report)
+
+
+def run_with_bounded_retries(
+    run,
+    *,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    outage_delays: tuple[float, ...] | None = None,
+    budget_seconds: float | None = None,
+) -> int:
+    """Replay typed upstream failures within fixed, bounded limits.
+
+    * Generic transient failure (exit 77, e.g. population drift): one replay
+      after ``RETRY_DELAY_SECONDS``, exactly as before.
+    * Source outage proved by the breaker (internal exit 69): replay on the
+      progressive ``outage_delays`` schedule, while the wall-clock budget
+      allows it.
+
+    Structural failures are never replayed. The internal outage code is mapped
+    back to 77, so systemd and the freshness contract see the same exits.
+    """
+    delays = tuple(outage_retry_delays() if outage_delays is None else outage_delays)
+    budget = float(retry_budget_seconds() if budget_seconds is None else budget_seconds)
+    started = clock()
+    generic_replay_used = False
+    outage_replays = 0
+    while True:
+        result = run()
+        if result == EXIT_SOURCE_OUTAGE:
+            if outage_replays >= len(delays):
+                logger.error("PNCP source outage persisted after %d replays", outage_replays)
+                return EXIT_RETRYABLE_SOURCE
+            delay = float(delays[outage_replays])
+            if clock() - started + delay > budget:
+                logger.error("PNCP source outage: retry budget %.0fs exhausted", budget)
+                return EXIT_RETRYABLE_SOURCE
+            outage_replays += 1
+            logger.warning(
+                "PNCP source outage; replay %d/%d in %.0fs",
+                outage_replays,
+                len(delays),
+                delay,
+            )
+            sleep(delay)
+            continue
+        if result == EXIT_RETRYABLE_SOURCE and not generic_replay_used:
+            if clock() - started + RETRY_DELAY_SECONDS > budget:
+                return result
+            generic_replay_used = True
+            logger.warning("Typed PNCP source failure; retrying once in %ss", RETRY_DELAY_SECONDS)
+            sleep(RETRY_DELAY_SECONDS)
+            continue
         return result
-    logger.warning("Typed PNCP source failure; retrying once in %ss", RETRY_DELAY_SECONDS)
-    sleep(RETRY_DELAY_SECONDS)
-    return run()
+
+
+def run_with_one_retry(run, *, sleep=time.sleep) -> int:
+    """Backward-compatible name for :func:`run_with_bounded_retries`."""
+    return run_with_bounded_retries(run, sleep=sleep)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -251,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return EXIT_LOCK_BUSY
     try:
-        return run_with_one_retry(lambda: _run_incremental(args))
+        return run_with_bounded_retries(lambda: _run_incremental(args))
     finally:
         if fence is not None:
             fence.release()
@@ -440,7 +551,7 @@ def _run_incremental(args: argparse.Namespace) -> int:
         report.get("run_id"),
     )
     if not ok:
-        return retry_exit_for_report(report)
+        return failure_exit_for_report(report)
     if (report.get("storage_retention") or {}).get("status") == "DEGRADED":
         logger.error(
             "Contracts persisted, but storage retention is DEGRADED; "

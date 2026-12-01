@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import time
 import uuid
@@ -95,6 +96,18 @@ _PAGE_RETRYABLE = frozenset(
         FetchStatus.HTTP_SERVER_ERROR,
         FetchStatus.CONNECTION_FAILED,
     }
+)
+# Source-outage breaker. PNCP answers HTTP 503 for every window during its
+# nightly unavailability (~04:00-04:35 America/Sao_Paulo). Without a breaker
+# each attempt spent the whole page retry budget on all seven windows, i.e.
+# 42 requests per attempt against an upstream that is down. Once this many
+# consecutive windows end only in transient upstream page failures, the
+# remaining windows are deferred (never marked complete) and the attempt ends
+# early so the runner can replay after a longer pause. 0 disables the breaker.
+_SOURCE_OUTAGE_WINDOWS = max(0, int(os.getenv("CONTRACTS_SOURCE_OUTAGE_WINDOWS", "2")))
+_TRANSIENT_PAGE_ERROR = re.compile(
+    r"^page\s+\d+:\s*\[(http_server_error|connection_failed|http_rate_limit|rate_limit)\]",
+    re.IGNORECASE,
 )
 
 
@@ -184,6 +197,42 @@ def should_replay_mutable_window(
         and retries_used < max(0, int(max_retries))
         and all(str(error).startswith("source_population_drift:") for error in errors)
     )
+
+
+def is_source_outage_window(
+    status: str,
+    errors: Sequence[str],
+    *,
+    persistence_failed: bool,
+) -> bool:
+    """True when a window ended only because PNCP pages kept failing upstream.
+
+    Only typed transient page failures (5xx, connection, rate limit) count.
+    Population drift, persistence, schema or request-contract errors are not an
+    outage and never trip the breaker.
+    """
+    return bool(
+        status in {"failed", "partial"}
+        and not persistence_failed
+        and errors
+        and all(_TRANSIENT_PAGE_ERROR.match(str(error).strip()) for error in errors)
+    )
+
+
+def remaining_window_keys(
+    cur: date,
+    *,
+    today: date,
+    closed_through: date,
+    window_days: int,
+) -> list[str]:
+    """Window keys ``run_pilot`` would still visit from ``cur`` (same boundaries)."""
+    keys: list[str] = []
+    while cur < today:
+        window_end = min(cur + timedelta(days=window_days - 1), closed_through)
+        keys.append(f"{_fmt(cur)}_{_fmt(window_end)}")
+        cur = window_end + timedelta(days=1)
+    return keys
 
 
 def evaluate_window_completion(
@@ -622,6 +671,51 @@ def _contract_relation_sizes(conn: Any) -> dict[str, int]:
         cur.close()
 
 
+class StorageHeadroomRefusedError(RuntimeError):
+    """The storage guard refused a contracts batch before any mutation.
+
+    Typed so the run report, the incremental exit code and the alert checker
+    can name the cause (``storage_low_free``) and the operator action instead
+    of a generic ``service_failed``.
+    """
+
+    reason_code = "storage_low_free"
+
+    def __init__(self, *, available: int, required: int, low_free: int, space_path: str) -> None:
+        self.available = int(available)
+        self.required = int(required)
+        self.low_free = int(low_free)
+        self.space_path = str(space_path)
+        super().__init__(
+            f"{self.reason_code}: storage retention preflight refused batch before mutation "
+            f"after cleanup: available={self.available} required={self.required} "
+            f"low_free={self.low_free}"
+        )
+
+    def as_evidence(self) -> dict[str, Any]:
+        return {
+            "reason_code": self.reason_code,
+            "space_path": self.space_path,
+            "available_bytes": self.available,
+            "required_bytes": self.required,
+            "low_free_bytes": self.low_free,
+            "shortfall_bytes": max(0, self.required - self.available),
+            "action": (
+                f"Free at least {max(0, self.required - self.available)} bytes on the filesystem of "
+                f"{self.space_path} (or lower STORAGE_RETENTION_LOW_FREE_BYTES with explicit approval). "
+                "Ingestion stays blocked and downstream freshness turns stale until then."
+            ),
+        }
+
+
+def _note_storage_refusal(report: dict[str, Any], exc: BaseException) -> None:
+    if isinstance(exc, StorageHeadroomRefusedError):
+        report["storage_refusal"] = {
+            **exc.as_evidence(),
+            "at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        }
+
+
 def _storage_preflight(
     conn: Any,
     payload: list[dict[str, Any]],
@@ -684,9 +778,11 @@ def _storage_preflight(
         )
         available = filesystem_free_bytes(Path(space_raw))
         if preflight.status != "SATISFIED" or available < required:
-            raise RuntimeError(
-                "storage retention preflight refused batch before mutation after cleanup: "
-                f"available={available} required={required} low_free={low_free}"
+            raise StorageHeadroomRefusedError(
+                available=available,
+                required=required,
+                low_free=low_free,
+                space_path=space_raw,
             )
 
 
@@ -1528,6 +1624,11 @@ def run_pilot(
             "windows_partial": 0,
             "windows_failed": 0,
             "windows_skipped_resume": 0,
+            "windows_deferred_source_outage": 0,
+        },
+        "source_outage": {
+            "tripped": False,
+            "threshold_windows": _SOURCE_OUTAGE_WINDOWS,
         },
         "status": "running",
         "errors": [],
@@ -1540,6 +1641,7 @@ def run_pilot(
         conn.autocommit = False
 
     window_retry_counts: dict[str, int] = {}
+    outage_streak = 0
     try:
         cur_date = start
         while cur_date < today:
@@ -1676,6 +1778,7 @@ def run_pilot(
                                 report["totals"]["skipped"] += sk
                                 pagination.record_persisted(ins + sk)
                             except Exception as e:
+                                _note_storage_refusal(report, e)
                                 err = f"upsert failed window={window_key} page~{page}: {e}"
                                 logger.exception(err)
                                 window_errors.append(err)
@@ -1733,6 +1836,7 @@ def run_pilot(
                             report["totals"]["skipped"] += sk
                             pagination.record_persisted(ins + sk)
                         except Exception as e:
+                            _note_storage_refusal(report, e)
                             err = f"upsert failed window={window_key} flush: {e}"
                             logger.exception(err)
                             window_errors.append(err)
@@ -1828,6 +1932,7 @@ def run_pilot(
                             report["totals"]["skipped"] += sk
                             pagination.record_persisted(ins + sk)
                         except Exception as exc:  # noqa: BLE001
+                            _note_storage_refusal(report, exc)
                             err = f"upsert failed window={window_key} tail page~{tail_page}: {exc}"
                             logger.exception(err)
                             window_errors.append(err)
@@ -2016,6 +2121,35 @@ def run_pilot(
                 Path(output_json).write_text(json.dumps(interim, indent=2, default=str), encoding="utf-8")
 
             cur_date = window_end + timedelta(days=1)
+            if is_source_outage_window(w_status, window_errors, persistence_failed=persist_failed):
+                outage_streak += 1
+            else:
+                outage_streak = 0
+            if _SOURCE_OUTAGE_WINDOWS and outage_streak >= _SOURCE_OUTAGE_WINDOWS and cur_date < today:
+                deferred = remaining_window_keys(
+                    cur_date,
+                    today=today,
+                    closed_through=closed_through,
+                    window_days=window_days,
+                )
+                report["totals"]["windows_deferred_source_outage"] = len(deferred)
+                report["source_outage"] = {
+                    "tripped": True,
+                    "threshold_windows": _SOURCE_OUTAGE_WINDOWS,
+                    "consecutive_windows": outage_streak,
+                    "last_failed_window": window_key,
+                    "deferred_windows": deferred,
+                    "last_error": window_errors[0][:300] if window_errors else None,
+                }
+                logger.warning(
+                    "PNCP source outage: %d consecutive windows ended in transient upstream "
+                    "failures (last=%s); deferring %d remaining windows without marking them complete",
+                    outage_streak,
+                    window_key,
+                    len(deferred),
+                )
+                print(f"SOURCE_OUTAGE deferred={len(deferred)} after={window_key}", flush=True)
+                break
             if cur_date < today:
                 time.sleep(CONTRACTS_JANELA_DELAY)
 

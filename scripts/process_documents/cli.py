@@ -10,6 +10,9 @@ from typing import Any
 
 from scripts.ops.multi_source_open_pack.pilot_gate import PilotScaleBlockedError
 
+# Same meaning as weekly_cycle.EXIT_BLOCKED: a governance hold, not a crash.
+EXIT_PILOT_BLOCKED = 3
+
 
 def _print(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
@@ -616,9 +619,13 @@ def main(argv: list[str] | None = None) -> int:
                 "terminal_state": "BLOCKED",
                 "queue_mutated": False,
                 "pilot_gate": exc.decision.to_dict(),
+                "next_action": (
+                    "Governance hold, not a crash: a human must approve the pilot scale "
+                    "and set EXTRA_PILOT_APPROVAL before scale collection runs."
+                ),
             }
         )
-        return 1
+        return EXIT_PILOT_BLOCKED
 
 
 if __name__ == "__main__":
