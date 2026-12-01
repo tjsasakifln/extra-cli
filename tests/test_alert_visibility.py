@@ -117,3 +117,18 @@ def test_alert_delivery_passes_when_failures_are_old_or_absent(tmp_path: Path) -
     )
     ok, message = check_alert_delivery((old, tmp_path / "missing.jsonl"), now=now, window_hours=24)
     assert ok, message
+
+
+def test_dual_coverage_artifact_is_found_in_working_directory(tmp_path: Path) -> None:
+    from scripts.health_check import _artifact_roots, check_dual_coverage_artifact
+
+    release = tmp_path / "release"
+    workdir = tmp_path / "workdir"
+    summary = workdir / "output" / "coverage" / "dual-latest" / "dual-capability-coverage-summary.json"
+    summary.parent.mkdir(parents=True)
+    summary.write_text("{}", encoding="utf-8")
+
+    ok, message = check_dual_coverage_artifact([release, workdir])
+    assert message != "dual coverage summary missing"
+    assert check_dual_coverage_artifact([release]) == (False, "dual coverage summary missing")
+    assert _artifact_roots(workdir)[0] == workdir.resolve()

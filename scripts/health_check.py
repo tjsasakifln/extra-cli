@@ -359,16 +359,27 @@ def validate_dual_coverage_summary(data: dict) -> tuple[bool, str]:
     return True, "dual PASS with explicit denominator/as_of"
 
 
-def check_dual_coverage_artifact() -> tuple[bool, str]:
+def _artifact_roots(cwd: Path | None = None) -> list[Path]:
+    """Writable working directory first, then the code tree.
+
+    Under an immutable release the code lives in a read-only tree while
+    ``output/`` is written under the unit's WorkingDirectory
+    (/opt/extra-consultoria); looking only next to the code reported a present
+    artifact as missing.
+    """
+    roots = [(cwd or Path.cwd()).resolve(), Path(__file__).resolve().parents[1]]
+    return list(dict.fromkeys(roots))
+
+
+def check_dual_coverage_artifact(roots: list[Path] | None = None) -> tuple[bool, str]:
     """Require dual coverage artifact PASS with both capabilities >=95%."""
     candidates = [
         "output/coverage/dual-campaign-orrc-01/dual-capability-coverage-summary.json",
         "output/coverage/dual-latest/dual-capability-coverage-summary.json",
         "output/coverage/dual-capability-coverage-summary.json",
     ]
-    root = Path(__file__).resolve().parents[1]
-    for rel in candidates:
-        path = root / rel
+    paths = [root / rel for root in (roots or _artifact_roots()) for rel in candidates]
+    for path in paths:
         if not path.is_file():
             continue
         try:
