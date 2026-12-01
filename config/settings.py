@@ -23,9 +23,16 @@ PDF_DIR = OUTPUT_DIR / "pdfs"
 EXCEL_DIR = OUTPUT_DIR / "excels"
 LOG_DIR = OUTPUT_DIR / "logs"
 
-# Ensure output dirs exist
+# Ensure output dirs exist when the tree is writable. Immutable releases
+# (/opt/extra-consultoria-releases/<sha>) are root-owned and read-only: a
+# failed mkdir there must not abort the import of every module that reads
+# settings (health check and alert checker died on PermissionError). Writers
+# that need these directories still fail at their own write, with the path.
 for _d in (INTEL_DIR, REPORTS_DIR, PDF_DIR, EXCEL_DIR, LOG_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
+    try:
+        _d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 
 # ---------------------------------------------------------------------------
 # Database
