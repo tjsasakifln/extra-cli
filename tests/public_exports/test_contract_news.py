@@ -12,7 +12,7 @@ import pytest
 from scripts.official_contract_semantics.http_client import FetchResult
 from scripts.public_exports import contract_news as news
 from scripts.public_exports import market_radar as radar
-from scripts.public_exports.contract_news_context import EvidenceResponse
+from scripts.public_exports.contract_news_context import MAX_CONTEXT_SECONDS, EvidenceResponse
 
 NOW = dt.datetime(2026, 11, 19, 16, 0, tzinfo=dt.UTC)
 ID = "11222333000181-2-000123/2026"
@@ -445,6 +445,13 @@ def test_radar_sqlite_byte_tampering_and_writable_files_refused(tmp_path):
     database.chmod(0o440)
     with pytest.raises(news.ExportError, match="radar_digest_mismatch"):
         news.select_from_radar(pointer, now=NOW, published_ids=[], recheck_ids=[])
+
+
+def test_radar_check_has_headroom_and_fits_the_publisher_timeout():
+    # Measured at 42 s on the production host. The publisher stops the whole
+    # producer at 480 s: digest, check, selection and documents must fit.
+    assert news.RADAR_CHECK_SECONDS >= 3 * 42
+    assert 120 + news.RADAR_CHECK_SECONDS + 30 + MAX_CONTEXT_SECONDS < 480
 
 
 def test_radar_reader_cannot_modify_sqlite_source(tmp_path):

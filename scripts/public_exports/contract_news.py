@@ -49,6 +49,9 @@ SCHEMA = "confenge.contract-news-facts/v1"
 EDITORIAL_SCOPE_SCHEMA = "confenge.contract-news-editorial-scope/v1"
 DEFAULT_LOOKBACK_DAYS = 7
 MAX_REQUESTS = 20
+# quick_check took 42 s on the 2.3 GB snapshot with the host under its usual
+# load; a 60 s ceiling turned ordinary disk contention into a lost round.
+RADAR_CHECK_SECONDS = 180
 MAX_RECHECKS = 5
 MAX_PUBLISHED_IDS = 10_000
 MAX_BODY_BYTES = 256 * 1024
@@ -481,7 +484,7 @@ def select_from_radar(
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA temp_store=MEMORY")
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + RADAR_CHECK_SECONDS
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
             if db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 raise ExportError("invalid_radar_sqlite_version")
