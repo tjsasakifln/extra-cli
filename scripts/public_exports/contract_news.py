@@ -56,7 +56,11 @@ MAX_PUBLISHED_IDS = 10_000
 MAX_BODY_BYTES = 256 * 1024
 MAX_SNAPSHOT_BYTES = 3 * 1024 * 1024
 MAX_RADAR_BYTES = 4 * 1024**3
-SOURCE_MAX_AGE = dt.timedelta(hours=26)
+# Collection runs on its own schedule, so a late or failed crawl must not stop
+# the news. The collected base only proposes candidates; each one is confirmed
+# live on PNCP in the same round. Past a week the candidate window itself is
+# half empty, which means a broken collection and not a delay.
+SOURCE_MAX_AGE = dt.timedelta(days=7)
 CLOCK_SKEW = dt.timedelta(minutes=5)
 SOURCE_TIMEZONE = ZoneInfo("America/Sao_Paulo")
 ENGINEERING_OBJECT = re.compile(
@@ -410,10 +414,8 @@ def _radar_meta(meta: Any, now: dt.datetime) -> dict[str, Any]:
     }.items()):
         raise ExportError("invalid_radar_metadata")
     clocks = {key: _source_clock(meta.get(key)) for key in ["generated_at", "source_as_of", "ingestion_latest_at"]}
-    for key, maximum in [("generated_at", dt.timedelta(hours=36)), ("source_as_of", SOURCE_MAX_AGE),
-                         ("ingestion_latest_at", SOURCE_MAX_AGE)]:
-        clock = clocks[key]
-        if clock is None or clock > now + CLOCK_SKEW or now - clock > maximum:
+    for clock in clocks.values():
+        if clock is None or clock > now + CLOCK_SKEW or now - clock > SOURCE_MAX_AGE:
             raise ExportError("stale_or_invalid_radar_clock")
     if clocks["source_as_of"] > clocks["generated_at"] or clocks["ingestion_latest_at"] > clocks["generated_at"]:
         raise ExportError("inverted_radar_clocks")

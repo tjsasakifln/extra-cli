@@ -303,7 +303,7 @@ def test_candidate_query_uses_persisted_dates_explicit_ids_and_bounded_limit():
 def test_stale_lake_refused_before_any_candidate_appears():
     conn = MagicMock()
     cursor = conn.cursor.return_value.__enter__.return_value
-    cursor.fetchone.return_value = (NOW, NOW - dt.timedelta(days=3))
+    cursor.fetchone.return_value = (NOW, NOW - dt.timedelta(days=8))
     with pytest.raises(news.ExportError, match="stale_lake_ingestion"):
         news.select_candidates(conn, now=NOW, published_ids=[], recheck_ids=[])
     assert cursor.execute.call_count == 1
@@ -423,7 +423,9 @@ def test_real_sqlite_radar_selection_excludes_published_and_rechecks_old(tmp_pat
     (lambda p: p["meta"].update(producer="different"), "invalid_radar_metadata"),
     (lambda p: p["meta"].update(value_aggregation=True), "invalid_radar_metadata"),
     (lambda p: p["meta"].update(ingestion_latest_at="2026-11-01T12:00:00Z"), "stale_or_invalid_radar_clock"),
-    (lambda p: p["meta"].update(source_as_of="2026-11-18T13:59:00Z"), "stale_or_invalid_radar_clock"),
+    (lambda p: p["meta"].update(source_as_of="2026-11-12T15:59:00Z"), "stale_or_invalid_radar_clock"),
+    (lambda p: p["meta"].update(generated_at="2026-11-12T15:59:00Z"), "stale_or_invalid_radar_clock"),
+    (lambda p: p["meta"].update(ingestion_latest_at="2026-11-19T17:00:00Z"), "stale_or_invalid_radar_clock"),
     (lambda p: p["meta"].update(record_count=999), "radar_metadata_mismatch"),
 ])
 def test_radar_pointer_tampering_and_staleness_refused(tmp_path, mutate, reason):
@@ -431,6 +433,18 @@ def test_radar_pointer_tampering_and_staleness_refused(tmp_path, mutate, reason)
     rewrite_pointer(pointer, mutate)
     with pytest.raises(news.ExportError, match=reason):
         news.select_from_radar(pointer, now=NOW, published_ids=[], recheck_ids=[])
+
+
+@pytest.mark.parametrize("days", [2, 5, 7])
+def test_late_collection_does_not_stop_the_news(tmp_path, days):
+    # 2026-12-20: PNCP was unreachable for a day and the news stopped with it.
+    pointer = radar_snapshot(tmp_path)
+    later = NOW + dt.timedelta(days=days, hours=-1)
+    fresh, _, metadata = news.select_from_radar(
+        pointer, now=later, published_ids=[], recheck_ids=[], lookback_days=14,
+    )
+    assert fresh == [SECOND_ID]
+    assert metadata["source_as_of"] == "2026-11-19T16:00:00Z"
 
 
 def test_radar_sqlite_byte_tampering_and_writable_files_refused(tmp_path):
