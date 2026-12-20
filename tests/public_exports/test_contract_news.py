@@ -11,6 +11,7 @@ import pytest
 
 from scripts.official_contract_semantics.http_client import FetchResult
 from scripts.public_exports import contract_news as news
+from scripts.public_exports import contract_news_context
 from scripts.public_exports import market_radar as radar
 from scripts.public_exports.contract_news_context import MAX_CONTEXT_SECONDS, EvidenceResponse
 
@@ -346,7 +347,7 @@ def test_bounded_http_transport_refuses_oversized_body_and_redirect():
     response.close.assert_called_once()
     request = MagicMock(full_url=news.source_urls(ID)[1])
     with pytest.raises(news.urllib.error.HTTPError):
-        news._NoRedirect().redirect_request(request, None, 302, "redirect", {}, "http://localhost/")
+        contract_news_context._NoRedirect().redirect_request(request, None, 302, "redirect", {}, "http://localhost/")
 
 
 def test_transport_has_one_request_and_no_shared_cache(monkeypatch):

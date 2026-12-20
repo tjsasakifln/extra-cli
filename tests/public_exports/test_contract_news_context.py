@@ -3,7 +3,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import ssl
 import subprocess
+import urllib.error
+import urllib.request
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -423,3 +426,51 @@ def test_context_decimal_zero_stays_zero_not_missing():
     result = context.normalize_purchase(response(context.purchase_urls(PURCHASE)[1], purchase(valorTotalHomologado=0)), PURCHASE, NOW)
     assert result["awarded_value"] == {"amount": "0", "currency": "BRL"}
     assert Decimal(result["estimated_value"]["amount"]) > 0
+
+
+class _Client:
+    def __init__(self, failures):
+        self.failures, self.calls = failures, []
+
+    def open(self, request, timeout):
+        self.calls.append((request.full_url, dict(request.header_items())))
+        failure = self.failures.get(request.host)
+        if failure:
+            raise failure
+        return "response"
+
+
+CERTIFICATE_FAILURE = urllib.error.URLError(ssl.SSLCertVerificationError(1, "hostname mismatch"))
+OFFICIAL_REQUEST = urllib.request.Request(
+    "https://pncp.gov.br/api/pncp/v1/orgaos/11222333000181/contratos/2026/123", headers={"User-Agent": "test"},
+)
+
+
+def test_certificate_failure_moves_the_same_path_to_the_www_host(monkeypatch):
+    client = _Client({"pncp.gov.br": CERTIFICATE_FAILURE})
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: client)
+    assert context.open_official(OFFICIAL_REQUEST, 5) == "response"
+    assert [call[0] for call in client.calls] == [
+        OFFICIAL_REQUEST.full_url, "https://www.pncp.gov.br/api/pncp/v1/orgaos/11222333000181/contratos/2026/123",
+    ]
+    assert client.calls[0][1] == client.calls[1][1]
+
+
+def test_certificate_failure_on_both_hosts_stays_a_failure(monkeypatch):
+    client = _Client({"pncp.gov.br": CERTIFICATE_FAILURE, "www.pncp.gov.br": CERTIFICATE_FAILURE})
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: client)
+    with pytest.raises(urllib.error.URLError):
+        context.open_official(OFFICIAL_REQUEST, 5)
+    assert len(client.calls) == 2
+
+
+@pytest.mark.parametrize("failure", [
+    urllib.error.URLError(TimeoutError("slow")),
+    urllib.error.HTTPError("https://pncp.gov.br/", 503, "unavailable", {}, None),
+])
+def test_other_failures_never_change_host(monkeypatch, failure):
+    client = _Client({"pncp.gov.br": failure})
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: client)
+    with pytest.raises(urllib.error.URLError):
+        context.open_official(OFFICIAL_REQUEST, 5)
+    assert len(client.calls) == 1

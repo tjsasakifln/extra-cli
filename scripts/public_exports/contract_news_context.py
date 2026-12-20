@@ -14,6 +14,7 @@ import os
 import re
 import resource
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,8 @@ from scripts.public_exports.pdf_extract import verified_wheel
 SCHEMA = "confenge.contract-news-context/v1"
 PURCHASE_ID = re.compile(r"^(\d{14})-1-(\d{6})/(\d{4})$")
 CONTRACT_ID = re.compile(r"^(\d{14})-2-(\d{6})/(\d{4})$")
+PNCP_ORIGIN = "https://pncp.gov.br/"
+PNCP_WWW_ORIGIN = "https://www.pncp.gov.br/"
 MAX_PURCHASES = 5
 MAX_NEW_DOCUMENT_CONTRACTS = 2
 MAX_RECHECK_DOCUMENT_CONTRACTS = 2
@@ -136,6 +139,27 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect_refused", headers, fp)
 
 
+def open_official(request: urllib.request.Request, timeout: float) -> Any:
+    """Open one canonical PNCP URL; every attempt keeps full TLS verification.
+
+    On 2026-12-19 PNCP renewed its certificate covering only www.pncp.gov.br.
+    Only a certificate failure on the canonical host, which happens before any
+    response exists, moves the same path to the portal's own www host. Identity
+    and published links stay on the canonical URL.
+    """
+    client = urllib.request.build_opener(_NoRedirect())
+    try:
+        return client.open(request, timeout=timeout)  # noqa: S310 - callers pass exact generated HTTPS endpoints
+    except urllib.error.URLError as exc:
+        if (not isinstance(exc.reason, ssl.SSLCertVerificationError)
+                or not request.full_url.startswith(PNCP_ORIGIN)):
+            raise
+    fallback = urllib.request.Request(  # noqa: S310 - fixed HTTPS PNCP host, same generated path
+        PNCP_WWW_ORIGIN + request.full_url[len(PNCP_ORIGIN):], headers=dict(request.header_items()),
+    )
+    return client.open(fallback, timeout=timeout)  # noqa: S310 - fixed HTTPS PNCP host
+
+
 def fetch_evidence(url: str, limit: int, timeout: float) -> EvidenceResponse:
     """Read one generated PNCP URL, without redirects, retries or credentials."""
     if not re.fullmatch(
@@ -148,7 +172,7 @@ def fetch_evidence(url: str, limit: int, timeout: float) -> EvidenceResponse:
         "User-Agent": "CONFENGE-ContractNewsEvidence/1.0", "Accept": "application/json,application/pdf",
     })
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+        with open_official(request, timeout) as response:
             body = response.read(limit + 1)
             if response.status != 200 or len(body) > limit:
                 raise ContextError("evidence_response_unavailable")

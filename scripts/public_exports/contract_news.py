@@ -19,7 +19,6 @@ import stat
 import tempfile
 import time
 import unicodedata
-import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -31,7 +30,7 @@ from zoneinfo import ZoneInfo
 from scripts.contracts_identity import normalize_supplier_identity
 from scripts.historical_contract_authority.aec import AEC_TOKENS, aec_disposition
 from scripts.official_contract_semantics.http_client import FetchResult, fetch_official
-from scripts.public_exports.contract_news_context import EvidenceResponse, enrich_records, fetch_evidence
+from scripts.public_exports.contract_news_context import EvidenceResponse, enrich_records, fetch_evidence, open_official
 from scripts.public_exports.market_radar import (
     PNCP_ID_RE,
     UF_CODES,
@@ -259,11 +258,6 @@ def normalize_official(
     }
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        raise urllib.error.HTTPError(req.full_url, code, "redirect_refused", headers, fp)
-
-
 class _BoundedResponse:
     def __init__(self, response: Any) -> None:
         self.response = response
@@ -285,12 +279,11 @@ class _BoundedResponse:
 def fetch_contract(contract_id: str) -> FetchResult:
     """One HTTPS request to the identity-derived PNCP host, no redirects/retry."""
     _portal, api_url = source_urls(contract_id)
-    client = urllib.request.build_opener(_NoRedirect())
 
     def bounded_opener(request: urllib.request.Request, timeout: float) -> _BoundedResponse:
         if request.full_url != api_url:
             raise OSError("official_endpoint_mismatch")
-        return _BoundedResponse(client.open(request, timeout=timeout))  # noqa: S310 - exact generated HTTPS endpoint
+        return _BoundedResponse(open_official(request, timeout))
 
     return fetch_official(api_url, timeout_s=15, retries=0, rate_limit_s=0.25, opener=bounded_opener)
 
