@@ -24,8 +24,10 @@ primeira execução. IDs já publicados não concorrem como novidades.
 
 Cada execução consulta no máximo vinte detalhes oficiais, incluindo as
 revisões. A janela nova cobre hoje e os seis dias anteriores em
-`America/Sao_Paulo`. A origem persistida e sua última ingestão devem ter no
-máximo 26 horas; o snapshot Radar deve ter sido gerado há no máximo 36 horas.
+`America/Sao_Paulo`. A coleta é assíncrona e seu atraso não impede a exportação:
+a origem persistida, sua última ingestão e o snapshot Radar são aceitos com até
+sete dias, porque só propõem candidatos. Cada contrato é confirmado no detalhe
+oficial durante a própria execução.
 Relógios futuros acima de cinco minutos e ordenação temporal invertida são
 rejeitados. A seleção preliminar é limitada e usa o valor da projeção somente
 como heurística interna. O ranking final usa o valor oficial confirmado.
