@@ -19,7 +19,6 @@ import stat
 import tempfile
 import time
 import unicodedata
-import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -31,7 +30,7 @@ from zoneinfo import ZoneInfo
 from scripts.contracts_identity import normalize_supplier_identity
 from scripts.historical_contract_authority.aec import AEC_TOKENS, aec_disposition
 from scripts.official_contract_semantics.http_client import FetchResult, fetch_official
-from scripts.public_exports.contract_news_context import EvidenceResponse, enrich_records, fetch_evidence
+from scripts.public_exports.contract_news_context import EvidenceResponse, enrich_records, fetch_evidence, open_official
 from scripts.public_exports.market_radar import (
     PNCP_ID_RE,
     UF_CODES,
@@ -49,6 +48,9 @@ SCHEMA = "confenge.contract-news-facts/v1"
 EDITORIAL_SCOPE_SCHEMA = "confenge.contract-news-editorial-scope/v1"
 DEFAULT_LOOKBACK_DAYS = 7
 MAX_REQUESTS = 20
+# quick_check took 42 s on the 2.3 GB snapshot with the host under its usual
+# load; a 60 s ceiling turned ordinary disk contention into a lost round.
+RADAR_CHECK_SECONDS = 180
 MAX_RECHECKS = 5
 MAX_PUBLISHED_IDS = 10_000
 MAX_BODY_BYTES = 256 * 1024
@@ -256,11 +258,6 @@ def normalize_official(
     }
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        raise urllib.error.HTTPError(req.full_url, code, "redirect_refused", headers, fp)
-
-
 class _BoundedResponse:
     def __init__(self, response: Any) -> None:
         self.response = response
@@ -282,12 +279,11 @@ class _BoundedResponse:
 def fetch_contract(contract_id: str) -> FetchResult:
     """One HTTPS request to the identity-derived PNCP host, no redirects/retry."""
     _portal, api_url = source_urls(contract_id)
-    client = urllib.request.build_opener(_NoRedirect())
 
     def bounded_opener(request: urllib.request.Request, timeout: float) -> _BoundedResponse:
         if request.full_url != api_url:
             raise OSError("official_endpoint_mismatch")
-        return _BoundedResponse(client.open(request, timeout=timeout))  # noqa: S310 - exact generated HTTPS endpoint
+        return _BoundedResponse(open_official(request, timeout))
 
     return fetch_official(api_url, timeout_s=15, retries=0, rate_limit_s=0.25, opener=bounded_opener)
 
@@ -481,7 +477,7 @@ def select_from_radar(
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA temp_store=MEMORY")
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + RADAR_CHECK_SECONDS
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
             if db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 raise ExportError("invalid_radar_sqlite_version")
